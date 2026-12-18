@@ -325,6 +325,41 @@ class TestDirectBackendSQLAlchemyMocked:
             assert insp_mock.call_count == 3
 
     @pytest.mark.asyncio
+    async def test_bigquery_listing_strips_duplicated_dataset_prefix(self):
+        # BigQuery's SQLAlchemy inspector returns names already prefixed with
+        # the dataset ("Pricing_dashboard.keystring"). Keeping that prefix
+        # duplicates the dataset in qualified names and breaks matching against
+        # knowledge entries that reference project.dataset.table.
+        from sqlkeeper.validator import table_matches
+
+        mock_engine = MagicMock()
+        mock_insp = MagicMock()
+        mock_insp.get_schema_names.return_value = ["Pricing_dashboard"]
+        mock_insp.get_table_names.return_value = [
+            "Pricing_dashboard.keystring",
+            "Pricing_dashboard.ReservationMeasurement",
+        ]
+        mock_insp.get_view_names.return_value = ["Pricing_dashboard.FunnelView"]
+
+        with patch("sqlkeeper.backends.direct.inspect", return_value=mock_insp):
+            backend = DirectBackend(
+                dsn="bigquery://dp-ps-prod",
+                engine=mock_engine,
+            )
+            tables = await backend.list_tables()
+
+        assert {(t.schema, t.name) for t in tables} == {
+            ("Pricing_dashboard", "keystring"),
+            ("Pricing_dashboard", "ReservationMeasurement"),
+            ("Pricing_dashboard", "FunnelView"),
+        }
+        keystring = next(t for t in tables if t.name == "keystring")
+        # Trailing-segment matching must accept project.dataset.table references.
+        assert table_matches(
+            "dp-ps-prod.Pricing_dashboard.keystring", keystring.qualified_name
+        )
+
+    @pytest.mark.asyncio
     async def test_auth_error_detection(self):
         mock_conn = MagicMock()
         mock_conn.execute.side_effect = RuntimeError("401 Unauthorized")

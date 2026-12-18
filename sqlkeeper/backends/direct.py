@@ -1870,6 +1870,7 @@ class DirectBackend(ExecutionBackend):
 
         tables: list[TableInfo] = []
         seen: set[tuple[str, str]] = set()
+        scheme = self._effective_scheme()
 
         try:
             schemas = list(insp.get_schema_names())
@@ -1895,6 +1896,17 @@ class DirectBackend(ExecutionBackend):
                 logger.debug("Skipping view listing for schema '{}': {}", schema, exc)
 
             for name in sorted(set(names)):
+                # BigQuery's SQLAlchemy inspector returns table/view names already
+                # prefixed with the dataset (e.g. "Pricing_dashboard.keystring").
+                # Strip that prefix so the name stays a bare table name; otherwise
+                # the dataset is duplicated in qualified names and knowledge
+                # entries referencing project.dataset.table never match.
+                if (
+                    scheme == "bigquery"
+                    and schema
+                    and name.lower().startswith(f"{schema.lower()}.")
+                ):
+                    name = name[len(schema) + 1 :]
                 key = (schema.lower(), name.lower())
                 if key in seen:
                     continue

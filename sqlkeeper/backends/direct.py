@@ -1691,6 +1691,74 @@ class DirectBackend(ExecutionBackend):
             except Exception:
                 pass
 
+    def _execute_bigquery_with_timeout(
+        self,
+        client: Any,
+        sql: str,
+        max_rows: int,
+        timeout: float,
+    ) -> tuple[list[str], list[list[Any]], bool]:
+        timed_out = threading.Event()
+        job_ref: dict[str, Any] = {}
+
+        def _cancel() -> None:
+            job = job_ref.get("job")
+            if job is not None:
+                try:
+                    if job.done():
+                        return
+                    job.cancel()
+                except Exception:
+                    pass
+            timed_out.set()
+
+        timer = threading.Timer(timeout, _cancel)
+        timer.daemon = True
+        timer.start()
+        try:
+            job = client.query(sql)
+            job_ref["job"] = job
+            if timed_out.is_set():
+                raise BackendTimeoutError(
+                    f"Query timed out after {timeout:g}s and was cancelled on BigQuery."
+                )
+            rows_iter = job.result()
+            columns: list[str] = []
+            schema = getattr(rows_iter, "schema", None)
+            if schema:
+                columns = [
+                    str(getattr(f, "name", "") or getattr(f, "field_name", ""))
+                    for f in schema
+                ]
+            rows: list[list[Any]] = []
+            truncated = False
+            for row in rows_iter:
+                if len(rows) >= max_rows:
+                    truncated = True
+                    break
+                if not columns:
+                    fields = getattr(row, "_fields", None)
+                    if fields:
+                        columns = list(fields)
+                rows.append(list(row.values()))
+            if timed_out.is_set():
+                raise BackendTimeoutError(
+                    f"Query timed out after {timeout:g}s and was cancelled on BigQuery."
+                )
+            return columns, rows, truncated
+        except BackendTimeoutError:
+            raise
+        except Exception as exc:
+            if timed_out.is_set() or _is_timeout_failure(exc):
+                raise BackendTimeoutError(
+                    f"Query timed out after {timeout:g}s and was cancelled on BigQuery."
+                ) from exc
+            if _is_auth_failure(exc):
+                raise BackendAuthError(str(exc)) from exc
+            raise BackendError(f"BigQuery query failed: {exc}") from exc
+        finally:
+            timer.cancel()
+
     def _execute_sqlalchemy(
         self, sql: str, max_rows: int, start: float
     ) -> BackendExecutionResult:
@@ -1766,6 +1834,34 @@ class DirectBackend(ExecutionBackend):
                                 truncated=truncated,
                                 execution_time_ms=elapsed_ms,
                             )
+
+                elif timeout is not None and scheme == "bigquery":
+                    # BigQuery has no server-side statement timeout; enforce the
+                    # configured client-side timeout by cancelling the query job.
+                    raw_conn = getattr(
+                        getattr(conn, "connection", None), "dbapi_connection", None
+                    )
+                    client = None
+                    if raw_conn is not None:
+                        client = getattr(raw_conn, "_client", None) or getattr(
+                            raw_conn, "client", None
+                        )
+                    if client is not None and callable(getattr(client, "query", None)):
+                        columns, rows, truncated = self._execute_bigquery_with_timeout(
+                            client, sql, max_rows, timeout
+                        )
+                        elapsed_ms = int((time.monotonic() - start) * 1000)
+                        return BackendExecutionResult(
+                            columns=columns,
+                            rows=rows,
+                            row_count=len(rows),
+                            truncated=truncated,
+                            execution_time_ms=elapsed_ms,
+                        )
+                    logger.debug(
+                        "BigQuery connection does not expose a client; "
+                        "running without timeout enforcement."
+                    )
 
                 try:
                     result = conn.execute(text(sql))

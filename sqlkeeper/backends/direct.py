@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import anyio
+from concurrent.futures import ThreadPoolExecutor
 from loguru import logger
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Connection, Engine
@@ -66,6 +67,9 @@ def _is_system_schema(schema: str) -> bool:
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _READONLY_ENGINES_LOCK = threading.Lock()
 _READONLY_PROTECTED_ENGINES: weakref.WeakSet[Engine] = weakref.WeakSet()
+
+# Cap on concurrent per-schema metadata listings in _list_tables_sqlalchemy.
+_LIST_TABLES_MAX_WORKERS = 16
 _SQLITE_POOL_LOCKS_GUARD = threading.Lock()
 _SQLITE_POOL_LOCKS: weakref.WeakKeyDictionary[Any, threading.Lock] = (
     weakref.WeakKeyDictionary()
@@ -1879,10 +1883,7 @@ class DirectBackend(ExecutionBackend):
         if not schemas:
             schemas = [""]
 
-        for schema in schemas:
-            if schema and _is_system_schema(schema):
-                continue
-
+        def _collect_schema_names(schema: str) -> list[str]:
             schema_arg = schema or None
             names: list[str] = []
             try:
@@ -1893,7 +1894,20 @@ class DirectBackend(ExecutionBackend):
                 names.extend(insp.get_view_names(schema=schema_arg))
             except Exception as exc:
                 logger.debug("Skipping view listing for schema '{}': {}", schema, exc)
+            return names
 
+        # Enumerate non-system schemas in parallel: on large projects (e.g.
+        # BigQuery with 100+ datasets) the serial per-dataset metadata calls
+        # can take minutes and exceed MCP client timeouts.
+        active_schemas = [s for s in schemas if not (s and _is_system_schema(s))]
+        max_workers = min(_LIST_TABLES_MAX_WORKERS, len(active_schemas)) or 1
+        if max_workers > 1:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                names_by_schema = list(pool.map(_collect_schema_names, active_schemas))
+        else:
+            names_by_schema = [_collect_schema_names(s) for s in active_schemas]
+
+        for schema, names in zip(active_schemas, names_by_schema):
             for name in sorted(set(names)):
                 key = (schema.lower(), name.lower())
                 if key in seen:

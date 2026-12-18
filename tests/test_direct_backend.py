@@ -325,6 +325,48 @@ class TestDirectBackendSQLAlchemyMocked:
             assert insp_mock.call_count == 3
 
     @pytest.mark.asyncio
+    async def test_list_tables_parallelizes_schema_listing(self):
+        # Large projects (e.g. BigQuery with 100+ datasets) must not be
+        # enumerated serially: per-dataset metadata calls dominate cold-call
+        # latency and can exceed MCP client timeouts.
+        import threading
+        import time
+
+        schemas = [f"ds_{i:03d}" for i in range(12)]
+        lock = threading.Lock()
+        state = {"concurrent": 0, "max_concurrent": 0}
+
+        def slow_table_names(schema=None):
+            with lock:
+                state["concurrent"] += 1
+                state["max_concurrent"] = max(state["max_concurrent"], state["concurrent"])
+            try:
+                time.sleep(0.05)
+                return [f"{schema}.t1"]
+            finally:
+                with lock:
+                    state["concurrent"] -= 1
+
+        mock_engine = MagicMock()
+        mock_insp = MagicMock()
+        mock_insp.get_schema_names.return_value = schemas
+        mock_insp.get_table_names.side_effect = slow_table_names
+        mock_insp.get_view_names.return_value = []
+
+        with patch("sqlkeeper.backends.direct.inspect", return_value=mock_insp):
+            backend = DirectBackend(
+                dsn="bigquery://dp-ps-prod",
+                engine=mock_engine,
+            )
+            tables = await backend.list_tables()
+
+        # Serial execution would keep max_concurrent at 1.
+        assert state["max_concurrent"] >= 2
+        assert len(tables) == len(schemas)
+        # Schema order and per-schema name ordering are preserved.
+        assert tables[0].schema == "ds_000"
+
+    @pytest.mark.asyncio
     async def test_auth_error_detection(self):
         mock_conn = MagicMock()
         mock_conn.execute.side_effect = RuntimeError("401 Unauthorized")

@@ -788,6 +788,126 @@ class TestDirectBackendQueryTimeouts:
         assert rows == [[7]]
         assert trunc is False
 
+    def test_bigquery_job_cancelled_on_timeout_and_next_query_succeeds(self):
+        import threading
+        import time
+
+        from sqlkeeper.backends import BackendTimeoutError
+
+        cancelled = threading.Event()
+        cancel_calls = 0
+
+        class FakeRow:
+            _fields = ("val",)
+
+            def values(self):
+                return (7,)
+
+        class FakeResult:
+            schema = None
+
+            def __iter__(self):
+                return iter([FakeRow()])
+
+        class FakeJob:
+            def __init__(self, slow):
+                self.slow = slow
+
+            def result(self):
+                if self.slow:
+                    cancelled.wait(timeout=5.0)
+                    raise RuntimeError("499 Query cancelled by user")
+                return FakeResult()
+
+            def cancel(self):
+                nonlocal cancel_calls
+                cancel_calls += 1
+                cancelled.set()
+
+            def done(self):
+                return False
+
+        class FakeClient:
+            def __init__(self):
+                self.jobs = iter([FakeJob(True), FakeJob(False)])
+
+            def query(self, sql):
+                return next(self.jobs)
+
+        backend = DirectBackend(
+            dsn="bigquery://dp-ps-prod",
+            engine=MagicMock(),
+            query_timeout_seconds=0.1,
+        )
+        client = FakeClient()
+        t0 = time.monotonic()
+        with pytest.raises(BackendTimeoutError, match="timed out.*BigQuery"):
+            backend._execute_bigquery_with_timeout(client, "SELECT SLOW", 10, 0.1)
+        assert cancel_calls == 1
+        assert time.monotonic() - t0 < 2.0
+
+        cols, rows, trunc = backend._execute_bigquery_with_timeout(
+            client, "SELECT 7", 10, 2.0
+        )
+        assert cols == ["val"]
+        assert rows == [[7]]
+        assert trunc is False
+
+    @pytest.mark.asyncio
+    async def test_execute_routes_bigquery_through_timeout_path(self):
+        # _execute_sqlalchemy must route BigQuery through the timeout path
+        # whenever a timeout is configured, instead of an unbounded execute.
+        class FakeRow:
+            _fields = ("ok",)
+
+            def values(self):
+                return (1,)
+
+        class FakeResult:
+            schema = None
+
+            def __iter__(self):
+                return iter([FakeRow()])
+
+        class FakeJob:
+            def result(self):
+                return FakeResult()
+
+            def cancel(self):
+                pass
+
+            def done(self):
+                return True
+
+        class FakeClient:
+            def __init__(self):
+                self.queried: list[str] = []
+
+            def query(self, sql):
+                self.queried.append(sql)
+                return FakeJob()
+
+        fake_client = FakeClient()
+
+        mock_conn = MagicMock()
+        mock_conn.connection.dbapi_connection._client = fake_client
+        mock_conn.__enter__.return_value = mock_conn
+        mock_conn.__exit__.return_value = None
+        mock_engine = MagicMock()
+        mock_engine.connect.return_value = mock_conn
+
+        backend = DirectBackend(
+            dsn="bigquery://dp-ps-prod",
+            engine=mock_engine,
+            query_timeout_seconds=5.0,
+        )
+        result = await backend.execute("SELECT 1 AS ok", max_rows=10)
+
+        assert fake_client.queried == ["SELECT 1 AS ok"]
+        assert result.rows == [[1]]
+        # The unbounded SQLAlchemy execute path must not have been used.
+        mock_conn.execute.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_shared_in_memory_sqlite_concurrent_timeouts_do_not_clobber_handlers(self):
         import asyncio
